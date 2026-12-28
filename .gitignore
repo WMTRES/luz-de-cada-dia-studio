@@ -1,0 +1,12 @@
+Studio/*.bin
+Studio/*.sqlite
+Studio/__pycache__/
+instagram-auth.json
+Backup/
+Bom Dia/
+Boa Tarde/
+Boa Noite/
+Biblioteca/
+Automacao/runtime/
+*.mp4
+*.zip
