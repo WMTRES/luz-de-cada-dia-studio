@@ -6,7 +6,7 @@ from urllib import request, parse, error
 CHANNEL='UC3ljBqcAx39YJRP-aS94DWA'
 API='https://www.googleapis.com/youtube/v3/'
 TOKEN='https://oauth2.googleapis.com/token'
-DIR=Path(os.environ['LOCALAPPDATA'])/'LuzDeCadaDiaStudio'
+DIR=Path(os.environ.get('LOCALAPPDATA', os.environ.get('XDG_CACHE_HOME','/tmp')))/'LuzDeCadaDiaStudio'
 FILE=DIR/'youtube.bin'
 PENDING={}
 LOCK=threading.Lock()
@@ -157,4 +157,5 @@ def run(x,url,scan,root,db):
         if parent.get('videoId')!=x['video'] or not x['text'].strip():raise Problem('Resposta inválida.')
         return call(API+'comments?part=snippet',t,dict(snippet=dict(parentId=x['parent'],textOriginal=x['text'].strip())))
     raise Problem('Operação inválida.')
+
 
