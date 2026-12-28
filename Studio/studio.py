@@ -152,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     ThreadingHTTPServer.allow_reuse_address=False
-    try:server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+        try:server=ThreadingHTTPServer(('0.0.0.0',PORT),Handler)
     except OSError:
         import urllib.request
         if 'clips' in json.load(urllib.request.urlopen(URL+'/data',timeout=3)):webbrowser.open(URL)
@@ -160,5 +160,6 @@ if __name__=='__main__':
     threading.Thread(target=networks.worker,args=(database,ROOT,scan),daemon=True).start()
     if '--quiet' not in sys.argv:webbrowser.open(URL)
     server.serve_forever()
+
 
 
