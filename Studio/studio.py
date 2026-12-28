@@ -152,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     ThreadingHTTPServer.allow_reuse_address=False
-        try:server=ThreadingHTTPServer(('0.0.0.0',PORT),Handler)
+    try:server=ThreadingHTTPServer(('0.0.0.0',PORT),Handler)
     except OSError:
         import urllib.request
         if 'clips' in json.load(urllib.request.urlopen(URL+'/data',timeout=3)):webbrowser.open(URL)
