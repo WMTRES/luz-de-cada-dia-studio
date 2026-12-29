@@ -1,6 +1,6 @@
 """Hosted Studio. Never use desktop secrets or a shared database."""
 import json, re, urllib.request, urllib.error
-from http.cookies import SimpleCookie
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
@@ -11,7 +11,7 @@ CHANNELS = {
     'instagram': '6b31a1b0ff36e1dda205e166',
     'tiktok': '6b31a1e8ff36e1dda205e711'
 }
-COOKIE = '__Host-studio'
+
 
 def query(key, document):
     req = urllib.request.Request('https://api.buffer.com',
@@ -39,9 +39,6 @@ def hosted(base, root, origin):
         def end_headers(self):
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('Referrer-Policy','no-referrer')
-            if hasattr(self,'credential'):
-                age=2592000 if self.credential else 0
-                self.send_header('Set-Cookie',f'{COOKIE}={self.credential}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}')
             super().end_headers()
 
         def do_GET(self):
@@ -57,35 +54,13 @@ def hosted(base, root, origin):
             if path=='/data':
                 return self.reply(dict(today=datetime.now(ZoneInfo('Europe/Lisbon')).date().isoformat(),
                                        plans=[], clips=[], warnings=[], messages={}))
-            if path in ('/app.js','/style.css'):return super().do_GET()
+            if path=='/app.js':
+                js=(root/'app.js').read_text(encoding='utf-8-sig')
+                js=js.replace("fetch('/data'", "studioFetch('/data'").replace("fetch('/plan'", "studioFetch('/plan'")
+                return self.reply(js.encode(),'text/javascript; charset=utf-8')
+            if path=='/style.css':return super().do_GET()
             self.send_error(404)
 
         def do_POST(self):
-            if (self.path!='/network' or self.headers.get('Origin')!=origin or
-                self.headers.get('Host')!=urlsplit(origin).netloc or
-                self.headers.get_content_type()!='application/json'):
-                return self.send_error(403)
-            try:
-                n=int(self.headers.get('Content-Length',0))
-                if not 0<n<4096:return self.send_error(400)
-                body=json.loads(self.rfile.read(n))
-                op=body['op']
-                if op=='logout':
-                    self.credential=''
-                    return self.reply({})
-                jar=SimpleCookie(self.headers.get('Cookie',''))
-                key=body['key'].strip() if op=='login' else (jar[COOKIE].value if COOKIE in jar else '')
-                if not key:return self.reply({})
-                if not re.fullmatch(r'[A-Za-z0-9._~-]{20,512}',key):
-                    return self.reply('Confira a chave do Buffer.',code=400)
-                if op=='posts':return self.reply(posts(key,body['service']))
-                if op not in ('login','status'):return self.send_error(400)
-                rows=channels(key)
-                if not rows:return self.reply('Nenhum canal do projeto nesta conta.',code=403)
-                if op=='login':self.credential=key
-                self.reply(rows)
-            except urllib.error.HTTPError as error:
-                self.reply(f'Buffer retornou {error.code}. Confira a chave e as permissões.',code=502)
-            except (OSError,ValueError,TypeError,AttributeError,KeyError):
-                self.reply('Falha ao consultar o Buffer. Tente atualizar.',code=502)
+            self.send_error(403)
     return Hosted
