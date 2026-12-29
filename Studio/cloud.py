@@ -264,6 +264,8 @@ def hosted(base, root, origin):
             if self.headers.get('Host')!=urlsplit(origin).netloc:
                 return self.send_error(403)
             path=self.path.partition('?')[0]
+            if path=='/privacy':
+                return self.reply((root/'privacy.html').read_bytes(),'text/html; charset=utf-8')
             if path=='/':
                 html=(root/'index.html').read_text(encoding='utf-8-sig')
                 html=html.replace('Studio local','Studio online').replace('Dados neste computador','Planos neste navegador').replace('/social.js','/cloud.js')
@@ -376,3 +378,5 @@ def hosted(base, root, origin):
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
                 return self.reply('Não foi possível consultar o Buffer. Tente novamente.',code=502)
     return Hosted
+
+
