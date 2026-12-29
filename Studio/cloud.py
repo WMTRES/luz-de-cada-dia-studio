@@ -2,7 +2,8 @@
 import json, os, urllib.request, urllib.error, hmac, time, secrets
 from http.cookies import SimpleCookie, CookieError
 
-from datetime import datetime
+from datetime import datetime, timezone
+import base64, threading, hashlib
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
@@ -14,9 +15,9 @@ CHANNELS = {
 }
 
 
-def query(key, document):
+def query(key, document, variables=None):
     req = urllib.request.Request('https://api.buffer.com',
-        json.dumps({'query': document}).encode(),
+        json.dumps({'query': document,'variables':variables or {}}).encode(),
         {'Content-Type':'application/json','Authorization':'Bearer '+key})
     with urllib.request.urlopen(req,timeout=18) as response:
         result = json.load(response)
@@ -33,6 +34,96 @@ def posts(key, service):
     doc = '{posts(first:30,input:{organizationId:"'+ORG+'",filter:{channelIds:["'+CHANNELS[service]+'"]}}){edges{node{id text status dueAt sentAt}}}}'
     return [edge['node'] for edge in query(key,doc)['posts']['edges']]
 
+class Invalid(Exception): pass
+
+def upload(key, data):
+    def enc(s):return base64.b64encode(s.encode()).decode()
+    headers={'Authorization':'Bearer '+key,'Tus-Resumable':'1.0.0',
+             'Content-Type':'application/offset+octet-stream','Upload-Length':str(len(data)),
+             'Upload-Metadata':'filename '+enc('studio.mp4')+',organizationId '+enc(ORG)}
+    with urllib.request.urlopen(urllib.request.Request('https://uploads.buffer.com/uploads',data,headers),timeout=90) as r:
+        asset=json.load(r)
+    if asset.get('type')!='video' or asset.get('status')!='ready' or not asset.get('id'):
+        raise Invalid('O Buffer não confirmou o processamento do MP4. Confira o formato.')
+    return asset['id']
+
+def schedule(value):
+    try:
+        local=datetime.strptime(value,'%Y-%m-%dT%H:%M')
+    except (ValueError,TypeError):
+        raise Invalid('Informe a data e hora de Lisboa.')
+    zone=ZoneInfo('Europe/Lisbon')
+    aware=local.replace(tzinfo=zone)
+    if aware.utcoffset()!=aware.replace(fold=1).utcoffset():
+        raise Invalid('Horário ambíguo ou inexistente na mudança de hora em Lisboa.')
+    utc=aware.astimezone(timezone.utc)
+    if utc.timestamp()<=time.time()+60:raise Invalid('Escolha um horário com mais de um minuto de antecedência.')
+    return utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def inputs(body,asset):
+    targets=body.get('targets')
+    mode=body.get('mode')
+    if not isinstance(targets,list) or not 1<=len(targets)<=3 or any(not isinstance(s,str) or s not in CHANNELS for s in targets) or len(set(targets))!=len(targets):
+        raise Invalid('Selecione as redes do projeto.')
+    if mode not in ('now','later'):raise Invalid('Escolha publicar agora ou agendar.')
+    text=body.get('caption','').strip()
+    title=body.get('title','').strip()
+    if not 1<=len(text)<=2200:raise Invalid('Confira a legenda.')
+    if 'youtube' in targets and (not 1<=len(title)<=100 or '<' in title or '>' in title or type(body.get('kids')) is not bool):
+        raise Invalid('Confira o título e o público do YouTube.')
+    ai=body.get('ai') is True
+    meta={'youtube':dict(type='short',categoryId='22',title=title,privacy='public',madeForKids=body.get('kids'),isAiGenerated=ai),
+          'instagram':dict(type='reel',shouldShareToFeed=True,isAiGenerated=ai),
+          'tiktok':dict(isAiGenerated=ai)}
+    common=dict(text=text,schedulingType='automatic',mode='customScheduled' if mode=='later' else 'shareNow',
+                assets=[dict(video=dict(id=asset))],saveToDraft=False,needsApproval=False)
+    if mode=='later':common['dueAt']=schedule(body.get('when'))
+    return {s:dict(common,channelId=CHANNELS[s],metadata={s:meta[s]}) for s in targets}
+
+MUTATION="""mutation Studio($post:CreatePostInput!,$test:Boolean!){
+ createPost(input:$post) @skip(if:$test){
+ __typename ... on PostActionSuccess{post{id status dueAt}} ... on MutationError{message}
+ }}"""
+guard=threading.Lock()
+history={}
+
+def submit(key,body,asset,digest):
+    test=body['op']=='validate'
+    if not test and (body['op']!='send' or body.get('approved') is not True):
+        raise Invalid('Confirme o envio antes de continuar.')
+    jobs=inputs(body,asset)
+    active=channels(key)
+    if any(not active.get(s,{}).get('active') for s in jobs):
+        raise Invalid('Uma das redes está desconectada. Atualize as contas.')
+    results={}
+    for service,post in jobs.items():
+        identity=(digest,service)
+        if not test:
+            with guard:
+                now=time.time()
+                for k in list(history):
+                    if history[k]<now:del history[k]
+                if identity in history:
+                    results[service]={'error':'Envio recente deste vídeo. Confira o histórico antes de repetir.'}
+                    continue
+                history[identity]=now+86400
+        try:
+            data=query(key,MUTATION,dict(post=post,test=test))
+            if test:
+                if data!={}:raise ValueError()
+                results[service]={'status':'validated'}
+                continue
+            result=data['createPost']
+            if result.get('post',{}).get('id'):
+                results[service]=result['post']
+            elif result.get('message'):
+                with guard:history.pop(identity,None)
+                results[service]={'error':str(result['message'])[:400].replace(key,'***')}
+            else:raise ValueError()
+        except (OSError,ValueError,KeyError,AttributeError,TypeError):
+            results[service]={'error':'Falha ao validar a solicitação.' if test else 'Sem confirmação. Confira a rede antes de reenviar.'}
+    return results
+
 def hosted(base, root, origin):
     if not origin.startswith('https://'):
         raise ValueError('PUBLIC_ORIGIN precisa de HTTPS')
@@ -45,6 +136,11 @@ def hosted(base, root, origin):
         return hmac.digest(password,('studio-session:'+value).encode(),'sha256').hex()
 
     class Hosted(base):
+        def send_header(self, keyword, value):
+            if keyword.lower()=='content-security-policy':
+                value+="; media-src 'self' blob:; base-uri 'none'; form-action 'self'"
+            super().send_header(keyword,value)
+
         def end_headers(self):
             self.send_header('X-Content-Type-Options','nosniff')
             self.send_header('Referrer-Policy','no-referrer')
@@ -81,10 +177,28 @@ def hosted(base, root, origin):
             except (KeyError,ValueError,TypeError,CookieError):
                 return False
 
-        def do_POST(self):
+        def receive_video(self):
+            if (self.headers.get('Origin')!=origin or self.headers.get('Host')!=urlsplit(origin).netloc or
+                self.headers.get_content_type()!='video/mp4' or len(password)<24 or not key or not self.authenticated()):
+                return self.reply('Entre novamente no Studio.',code=401)
             try:
                 n=int(self.headers.get('Content-Length',0))
-                if not 0<n<=2048:raise ValueError()
+                if not 12<=n<=100*1024*1024:raise Invalid('Use MP4 de até 100 MB.')
+                data=self.rfile.read(n)
+                if len(data)!=n or data[4:8]!=b'ftyp':raise Invalid('MP4 incompleto ou inválido.')
+                digest=hashlib.sha256(data).hexdigest()
+                asset=upload(key,data)
+                ticket=asset+':'+digest+':'+str(int(time.time())+3600)
+                return self.reply({'video':ticket+':'+sign(ticket)})
+            except Invalid as exc:return self.reply(str(exc),code=400)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):
+                return self.reply('Falha ao transferir o vídeo. Nenhuma publicação criada.',code=502)
+
+        def do_POST(self):
+            if self.path=='/upload':return self.receive_video()
+            try:
+                n=int(self.headers.get('Content-Length',0))
+                if not 0<n<=32768:raise ValueError()
                 raw=self.rfile.read(n)
                 if (self.path!='/network' or self.headers.get('Origin')!=origin or
                     self.headers.get('Host')!=urlsplit(origin).netloc or
@@ -109,10 +223,17 @@ def hosted(base, root, origin):
                 return self.reply('Entre para consultar as contas.',code=401)
             try:
                 if op=='status':return self.reply(channels(key))
+                if op in ('validate','send'):
+                    ticket,signature=body.get('video','').rsplit(':',1)
+                    if not hmac.compare_digest(sign(ticket),signature):raise Invalid('Vídeo inválido.')
+                    asset,digest,deadline=ticket.split(':')
+                    if int(deadline)<=time.time():raise Invalid('O envio expirou. Selecione novamente o vídeo.')
+                    return self.reply(submit(key,body,asset,digest))
                 service=body.get('service')
                 if op=='posts' and isinstance(service,str) and service in CHANNELS:
                     return self.reply(posts(key,service))
                 return self.reply('Operação inválida.',code=400)
+            except Invalid as exc:return self.reply(str(exc),code=400)
             except urllib.error.HTTPError as error:
                 return self.reply(f'Buffer retornou {error.code}. Verifique o acesso e os limites.',code=502)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
