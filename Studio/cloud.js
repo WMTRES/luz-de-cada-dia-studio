@@ -42,9 +42,11 @@ async function social(){
    <div class="box">${Object.entries(channelNames).map(([id,title])=>{
     const row=result[id]
     return `<div class="line"><p><b>${title}</b> · ${esc(row?.name||'Conta ausente')} · ${row?.active?'Conectado':'Verificar no Buffer'}</p><button data-feed="${id}" ${row?.active?'':'disabled'}>Ver ${title}</button></div>`
-   }).join('')}<p><a href="https://publish.buffer.com/" target="_blank" rel="noopener">Publicar ou agendar no Buffer ↗</a></p></div>
+   }).join('')}<p><button class="primary" id="compose">Publicar ou agendar vídeo</button></p></div>
+   <div id="composeArea"></div>
    <section id="feed"><p>Escolha uma rede para ver até 30 publicações e agendamentos do Buffer.</p></section></div>`
   $('#logout').onclick=async()=>{try{await fromStudio('logout');if(page===3)accessForm()}catch{notify('Falha ao sair. Tente novamente.')}}
+  $('#compose').onclick=()=>{$('#compose').disabled=true;composeVideo(result)}
   for(const button of div.querySelectorAll('[data-feed]'))button.onclick=()=>loadFeed(button.dataset.feed)
  }catch(error){
   if(page!==3||rev!==cloudRevision)return
@@ -69,4 +71,87 @@ async function loadFeed(service){
   if(error.status===401)accessForm()
   else feed.textContent=error.message
  }
+}
+
+let previewUrl=''
+function composeVideo(rows){
+ const host=$('#composeArea')
+ host.innerHTML=`<form class="box" id="videoForm">
+ <div class="line"><h2>Novo vídeo</h2><button type="button" id="cancelVideo">Fechar</button></div>
+ <fieldset style="border:0;padding:0;min-width:0">
+ <label>Vídeo MP4 · até 100 MB<input id="videoFile" type="file" accept=".mp4,video/mp4" required></label>
+ <video id="watch" controls muted playsinline hidden style="max-height:300px;max-width:100%;margin:12px auto"></video>
+ <h3>Onde publicar</h3>
+ ${Object.entries(channelNames).map(([id,title])=>`<label style="display:flex;align-items:center;gap:8px;margin:10px 0"><input type="checkbox" name="dest" value="${id}" style="width:auto" ${rows[id]?.active?'checked':'disabled'}>${title} · ${esc(rows[id]?.name)}</label>`).join('')}
+ <div id="youtubeOptions"><label>Título do Short<input maxlength="100" id="videoTitle" required></label>
+ <label>Público do YouTube<select required id="audience"><option value="">Escolher público</option><option value="general">Não é feito para crianças</option><option value="kids">Feito para crianças</option></select></label></div>
+ <label>Legenda para as redes<textarea id="videoCaption" rows="4" required maxlength="2200"></textarea></label>
+ <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="generated" style="width:auto">Declarar conteúdo gerado por IA</label>
+ <label>Quando publicar<select id="publishMode"><option value="later">Agendar</option><option value="now">Publicar agora</option></select></label>
+ <label id="timeLabel">Data e hora de Lisboa<input id="publishTime" type="datetime-local" required></label>
+ <p>O vídeo será enviado ao Buffer para validação. A publicação exige sua confirmação.</p>
+ <button type="submit" class="primary">Validar e revisar</button>
+ </fieldset><div id="report" role="status"></div></form>`
+ const form=$('#videoForm'), fields=form.querySelector('fieldset'), report=$('#report'), file=$('#videoFile'), player=$('#watch')
+ let ticket='', busy=false
+ const checked=()=>Array.from(form.querySelectorAll('input[name=dest]:checked'),e=>e.value)
+ const release=()=>{if(previewUrl)URL.revokeObjectURL(previewUrl);previewUrl=''}
+ $('#cancelVideo').onclick=()=>{if(!busy){release();host.replaceChildren();$('#compose').disabled=false}}
+ file.onchange=()=>{
+  ticket='';release();player.hidden=true
+  if(file.files[0]){previewUrl=URL.createObjectURL(file.files[0]);player.src=previewUrl;player.hidden=false}
+ }
+ function update(){
+  const yt=checked().includes('youtube'),later=$('#publishMode').value==='later'
+  $('#youtubeOptions').hidden=!yt
+  $('#videoTitle').required=$('#audience').required=yt
+  $('#timeLabel').hidden=!later
+  $('#publishTime').required=later
+  $('#publishTime').disabled=!later
+  report.replaceChildren()
+ }
+ form.oninput=update
+ update()
+ const lock=value=>{busy=value;fields.disabled=value;$('#cancelVideo').disabled=value}
+ const display=results=>Object.entries(results).map(([id,r])=>{
+  const label={validated:'Formato validado',scheduled:'Agendado',sent:'Publicado',draft:'Rascunho',pending:'Pendente',buffer:'Na fila'}[r.status]||r.status
+  return `<p><b>${channelNames[id]}</b> · ${esc(r.error||label)} ${r.id?'· '+esc(r.id):''}</p>`
+ }).join('')
+ form.onsubmit=async e=>{
+  e.preventDefault()
+  if(busy||fields.disabled)return
+  const f=file.files[0],targets=checked()
+  if(!targets.length){report.textContent='Escolha ao menos uma rede.';return}
+  if(!f||f.size>104857600||!f.name.toLowerCase().endsWith('.mp4')||!player.videoWidth){report.textContent='Confira se o MP4 abre na prévia e tem até 100 MB.';return}
+  const job={targets,title:$('#videoTitle').value.trim(),caption:$('#videoCaption').value.trim(),mode:$('#publishMode').value,when:$('#publishTime').value,kids:$('#audience').value==='kids',ai:$('#generated').checked}
+  if(!job.caption){report.textContent='Escreva a legenda.';return}
+  try{
+   lock(true)
+   if(!ticket){
+    report.textContent='Enviando MP4 para validação…'
+    const response=await fetch('/upload',{method:'POST',headers:{'Content-Type':'video/mp4'},body:f})
+    const data=await response.json()
+    if(!response.ok)throw Error(data)
+    ticket=data.video
+   }
+   job.video=ticket
+   report.textContent='Validando o pedido nas redes selecionadas…'
+   const checks=await fromStudio('validate',job)
+   if(Object.values(checks).some(r=>r.error)){lock(false);report.innerHTML=display(checks);return}
+   const action=job.mode==='later'?'Agendar para '+job.when.split('T')[0].split('-').reverse().join('/')+' às '+job.when.split('T')[1]+' (Lisboa)':'Publicar agora'
+   busy=false;$('#cancelVideo').disabled=false
+   report.innerHTML=display(checks)+`<h3>${action}</h3><p>${esc(f.name)} · ${targets.map(id=>channelNames[id]).join(', ')}</p><p style="white-space:pre-wrap">${esc(job.caption)}</p><p>Nenhuma publicação criada ainda. A rede pode aplicar limites no envio.</p><div class="actions"><button type="button" id="change">Editar</button><button type="button" id="approveVideo" class="primary">Confirmar e ${action.toLowerCase()}</button></div>`
+   $('#change').onclick=()=>{lock(false);update()}
+   $('#approveVideo').onclick=async()=>{
+    if(busy)return
+    lock(true);report.textContent='Enviando… Aguarde sem fechar esta página.'
+    try{
+     const results=await fromStudio('send',{...job,approved:true})
+     report.innerHTML='<h3>Resultado por rede</h3>'+display(results)+'<p>Consulte o histórico antes de repetir qualquer envio.</p>'
+    }catch{report.textContent='Sem confirmação. Confira cada rede antes de reenviar.'}
+    busy=false;$('#cancelVideo').disabled=false
+   }
+  }catch(err){lock(false);report.textContent=err.message}
+ }
+ host.scrollIntoView({block:'start'})
 }
