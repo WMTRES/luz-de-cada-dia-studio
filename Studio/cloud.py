@@ -1,4 +1,5 @@
-"""Hosted Studio. Never use desktop secrets or a shared database."""
+"""Hosted Studio. Credentials come exclusively from private server settings."""
+import youtube
 import json, os, urllib.request, urllib.error, hmac, time, secrets
 from http.cookies import SimpleCookie, CookieError
 
@@ -36,9 +37,98 @@ def posts(key, service):
 
 class Invalid(Exception): pass
 
+def google_account():
+    raw=os.environ.get('STUDIO_YOUTUBE_OAUTH','').strip()
+    if not raw: raise Invalid('A conexão direta do YouTube ainda precisa de autorização.')
+    try:
+        client=json.loads(raw)
+        if not all(isinstance(client[k],str) and client[k] for k in ('id','secret','refresh')):
+            raise ValueError()
+        return youtube.access(client)
+    except (ValueError,TypeError,KeyError):
+        raise Invalid('Confira a configuração do YouTube no Render.')
+
+def network_status(key):
+    rows={}
+    try:
+        token,channel=google_account()
+        rows['youtube']=dict(name=channel['snippet']['title'],active=True)
+    except (Invalid,youtube.Problem) as e:
+        rows['youtube']=dict(name=str(e),active=False)
+    if key:
+        try:
+            current=channels(key)
+            rows.update({s:v for s,v in current.items() if s!='youtube'})
+            rows['youtube']['legacy']=bool(current.get('youtube',{}).get('active'))
+        except (OSError,ValueError,KeyError,AttributeError,TypeError):
+            for service in ('instagram','tiktok'):
+                rows[service]=dict(name='Buffer indisponível',active=False)
+    return rows
+
+def youtube_feed():
+    token,channel=google_account()
+    result=[]
+    for video in youtube.videos(token,channel,{})['items']:
+        status=video['status']
+        snippet=video['snippet']
+        state='scheduled' if status.get('publishAt') else status['privacyStatus']
+        if status.get('uploadStatus') in ('failed','rejected','deleted'):state='error'
+        result.append(dict(id=video['id'],status=state,dueAt=status.get('publishAt'),
+                           sentAt=None if status.get('publishAt') else snippet.get('publishedAt'),
+                           title=snippet['title'],text=snippet.get('description','')))
+    return result
+
+def youtube_metadata(body):
+    title=body['title'].strip()
+    caption=body['caption'].strip()
+    if not 1<=len(title)<=100 or not caption or len(caption.encode())>5000 or any(c in title+caption for c in '<>'):
+        raise Invalid('Confira título e legenda do YouTube. Evite os sinais < e >.')
+    if type(body.get('kids')) is not bool or type(body.get('ai')) is not bool:
+        raise Invalid('Confira o público e a declaração de IA.')
+    status=dict(selfDeclaredMadeForKids=body['kids'],containsSyntheticMedia=body['ai'])
+    if body['mode']=='later':
+        status.update(privacyStatus='private',publishAt=schedule(body['when']))
+    elif body['mode']=='now':status.update(privacyStatus='public')
+    else:raise Invalid('Indique quando publicar.')
+    return dict(snippet=dict(title=title,description=caption,categoryId='22'),status=status)
+
+def youtube_send(body,data):
+    if body.get('approved') is not True or body.get('targets')!=['youtube']:
+        raise Invalid('Confirme o envio ao YouTube.')
+    if len(data)<12 or len(data)>104857600 or data[4:8]!=b'ftyp':
+        raise Invalid('MP4 incompleto ou inválido.')
+    meta=youtube_metadata(body)
+    token,channel=google_account()
+    due=meta['status'].get('publishAt')
+    ident=(hashlib.sha256(data).hexdigest(),'youtube')
+    with youtube.LOCK:
+        if history.get(ident,0)>time.time():raise Invalid('Este vídeo já teve um envio recente. Confira o canal.')
+        for video in youtube.videos(token,channel,{})['items']:
+            snippet=video['snippet']
+            if due and video['status'].get('publishAt')==due:
+                raise Invalid('Já existe um vídeo do canal nesse horário.')
+            if snippet['title']==meta['snippet']['title'] and snippet.get('description')==meta['snippet']['description']:
+                raise Invalid('Já existe um vídeo com esse título e essa legenda.')
+        if due:schedule(body['when'])
+        boundary=secrets.token_hex(24)
+        prefix=('--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+json.dumps(meta)+'\r\n--'+boundary+'\r\nContent-Type: video/mp4\r\n\r\n').encode()
+        payload=prefix+data+('\r\n--'+boundary+'--\r\n').encode()
+        history[ident]=time.time()+86400
+        try:
+            saved=youtube.call('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status',
+                               token,payload,'multipart/related; boundary='+boundary)
+        except youtube.Problem as exc:
+            if str(exc).startswith('Google recusou'):history.pop(ident,None)
+            raise
+        state=saved['status']
+        ok=(state.get('publishAt')==due and state.get('privacyStatus')==meta['status']['privacyStatus']
+            and state.get('uploadStatus') not in ('failed','rejected'))
+        if not ok:return dict(error='Envio recebido sem confirmação do horário. Confira o vídeo '+saved['id'])
+        return dict(id=saved['id'],status='scheduled' if due else 'accepted',dueAt=due)
+
 def schedule_draft(key,body):
     service=body.get('service')
-    if service not in CHANNELS or body.get('approved') is not True:
+    if service not in ('instagram','tiktok') or body.get('approved') is not True:
         raise Invalid('Confirme a rede e o agendamento.')
     with guard:
         rows=posts(key,service)
@@ -84,7 +174,7 @@ def schedule(value):
 def inputs(body,asset):
     targets=body.get('targets')
     mode=body.get('mode')
-    if not isinstance(targets,list) or not 1<=len(targets)<=3 or any(not isinstance(s,str) or s not in CHANNELS for s in targets) or len(set(targets))!=len(targets):
+    if not isinstance(targets,list) or not 1<=len(targets)<=2 or any(s not in ('instagram','tiktok') for s in targets) or len(set(targets))!=len(targets):
         raise Invalid('Selecione as redes do projeto.')
     if mode not in ('now','later'):raise Invalid('Escolha publicar agora ou agendar.')
     text=body.get('caption','').strip()
@@ -198,6 +288,22 @@ def hosted(base, root, origin):
             except (KeyError,ValueError,TypeError,CookieError):
                 return False
 
+        def direct_video(self):
+            if (self.headers.get('Origin')!=origin or self.headers.get('Host')!=urlsplit(origin).netloc or
+                self.headers.get_content_type()!='application/octet-stream' or len(password)<24 or not self.authenticated()):
+                return self.reply('Entre novamente no Studio.',code=401)
+            try:
+                n=int(self.headers.get('Content-Length',0))
+                if not 12<n<=104857600+32768:raise Invalid('Use MP4 de até 100 MB.')
+                line=self.rfile.readline(min(n,32768))
+                if not line.endswith(b'\n'):raise Invalid('Dados incompletos.')
+                data=self.rfile.read(n-len(line))
+                if len(data)!=n-len(line):raise Invalid('Envio incompleto.')
+                return self.reply(youtube_send(json.loads(line),data))
+            except (Invalid,youtube.Problem) as exc:return self.reply(str(exc),code=400)
+            except (ValueError,TypeError,KeyError,AttributeError,OSError):
+                return self.reply('Sem confirmação. Confira o canal antes de repetir.',code=502)
+
         def receive_video(self):
             if (self.headers.get('Origin')!=origin or self.headers.get('Host')!=urlsplit(origin).netloc or
                 self.headers.get_content_type()!='video/mp4' or len(password)<24 or not key or not self.authenticated()):
@@ -216,6 +322,7 @@ def hosted(base, root, origin):
                 return self.reply('Falha ao transferir o vídeo. Nenhuma publicação criada.',code=502)
 
         def do_POST(self):
+            if self.path=='/youtube-upload':return self.direct_video()
             if self.path=='/upload':return self.receive_video()
             try:
                 n=int(self.headers.get('Content-Length',0))
@@ -232,7 +339,7 @@ def hosted(base, root, origin):
             if op=='logout':
                 self.session=''
                 return self.reply({})
-            if len(password)<24 or not key:
+            if len(password)<24:
                 return self.reply('Configuração pendente no Render.',code=503)
             if op=='login':
                 if not hmac.compare_digest(str(body.get('code','')).strip().encode(),password):
@@ -243,7 +350,15 @@ def hosted(base, root, origin):
             if not self.authenticated():
                 return self.reply('Entre para consultar as contas.',code=401)
             try:
-                if op=='status':return self.reply(channels(key))
+                if op=='status':return self.reply(network_status(key))
+                if op=='checkYouTube':
+                    meta=youtube_metadata(body)
+                    google_account()
+                    return self.reply(dict(status='checked',dueAt=meta['status'].get('publishAt')))
+                if op=='posts' and body.get('service')=='youtube':return self.reply(youtube_feed())
+                if not key:raise Invalid('Buffer indisponível.')
+                if op=='posts' and body.get('service')=='legacy':
+                    return self.reply(posts(key,'youtube'))
                 if op=='scheduleDraft':return self.reply(schedule_draft(key,body))
                 if op in ('validate','send'):
                     ticket,signature=body.get('video','').rsplit(':',1)
@@ -255,7 +370,7 @@ def hosted(base, root, origin):
                 if op=='posts' and isinstance(service,str) and service in CHANNELS:
                     return self.reply(posts(key,service))
                 return self.reply('Operação inválida.',code=400)
-            except Invalid as exc:return self.reply(str(exc),code=400)
+            except (Invalid,youtube.Problem) as exc:return self.reply(str(exc),code=400)
             except urllib.error.HTTPError as error:
                 return self.reply(f'Buffer retornou {error.code}. Verifique o acesso e os limites.',code=502)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
