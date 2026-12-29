@@ -36,6 +36,27 @@ def posts(key, service):
 
 class Invalid(Exception): pass
 
+def schedule_draft(key,body):
+    service=body.get('service')
+    if service not in CHANNELS or body.get('approved') is not True:
+        raise Invalid('Confirme a rede e o agendamento.')
+    with guard:
+        rows=posts(key,service)
+        row=next((p for p in rows if p['id']==body.get('id')),None)
+        if not row or row['status']!='draft' or not row.get('dueAt') or row['dueAt']!=body.get('dueAt') or row['text']!=body.get('text'):
+            raise Invalid('Rascunho alterado. Atualize o histórico antes de continuar.')
+        due=datetime.fromisoformat(row['dueAt'].replace('Z','+00:00'))
+        if not due.tzinfo or due.timestamp()<=time.time()+60:
+            raise Invalid('O horário precisa estar no futuro.')
+        if any(p['status']!='draft' and p['dueAt']==row['dueAt'] for p in rows):
+            raise Invalid('Já existe um envio nesse horário.')
+        change=dict(id=row['id'],mode='customScheduled',dueAt=row['dueAt'],saveToDraft=False,schedulingType='automatic')
+        result=query(key,"""mutation ScheduleDraft($input:EditPostInput!){
+          editPost(input:$input){... on PostActionSuccess{post{id status dueAt}}
+          ... on MutationError{message}}}""",{'input':change})['editPost']
+        if result.get('message'):raise Invalid(result['message'][:400].replace(key,'***'))
+        return result['post']
+
 def upload(key, data):
     def enc(s):return base64.b64encode(s.encode()).decode()
     headers={'Authorization':'Bearer '+key,'Tus-Resumable':'1.0.0',
@@ -223,6 +244,7 @@ def hosted(base, root, origin):
                 return self.reply('Entre para consultar as contas.',code=401)
             try:
                 if op=='status':return self.reply(channels(key))
+                if op=='scheduleDraft':return self.reply(schedule_draft(key,body))
                 if op in ('validate','send'):
                     ticket,signature=body.get('video','').rsplit(':',1)
                     if not hmac.compare_digest(sign(ticket),signature):raise Invalid('Vídeo inválido.')
