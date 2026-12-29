@@ -33,7 +33,7 @@ function accessForm(message=''){
 }
 async function social(){
  const rev=++cloudRevision
- $('#subtitle').textContent='YouTube, Instagram e TikTok pelo Buffer'
+ $('#subtitle').textContent='YouTube direto · Instagram e TikTok pelo Buffer'
  div.innerHTML='<p role="status">Conferindo as contas…</p>'
  try{
   const result=await fromStudio('status')
@@ -41,10 +41,11 @@ async function social(){
   div.innerHTML=`<div class="net"><div class="line"><h2>Contas do projeto</h2><button id="logout">Sair</button></div>
    <div class="box">${Object.entries(channelNames).map(([id,title])=>{
     const row=result[id]
-    return `<div class="line"><p><b>${title}</b> · ${esc(row?.name||'Conta ausente')} · ${row?.active?'Conectado':'Verificar no Buffer'}</p><button data-feed="${id}" ${row?.active?'':'disabled'}>Ver ${title}</button></div>`
+    return `<div class="line"><p><b>${title}</b> · ${esc(row?.name||'Conta ausente')} · ${row?.active?(id==='youtube'?'Conexão direta':'Conectado'):'Verificar acesso'}</p><button data-feed="${id}" ${row?.active?'':'disabled'}>Ver ${title}</button></div>`
    }).join('')}<p><button class="primary" id="compose">Publicar ou agendar vídeo</button></p></div>
    <div id="composeArea"></div>
-   <section id="feed"><p>Escolha uma rede para ver até 30 publicações e agendamentos do Buffer.</p></section></div>`
+   ${result.youtube?.legacy?'<p><button data-feed="legacy">Fila anterior do YouTube no Buffer</button></p>':''}
+   <section id="feed"><p>O YouTube mostra os vídeos do canal, incluindo agendamentos diretos. Consulte a fila anterior antes de reenviar um vídeo.</p></section></div>`
   $('#logout').onclick=async()=>{try{await fromStudio('logout');if(page===3)accessForm()}catch{notify('Falha ao sair. Tente novamente.')}}
   $('#compose').onclick=()=>{$('#compose').disabled=true;composeVideo(result)}
   for(const button of div.querySelectorAll('[data-feed]'))button.onclick=()=>loadFeed(button.dataset.feed)
@@ -61,12 +62,13 @@ async function loadFeed(service){
  try{
   const items=await fromStudio('posts',{service})
   if(rev!==cloudRevision||!feed.isConnected)return
-  const labels={sent:'Publicado',scheduled:'Agendado',draft:'Rascunho',pending:'Pendente',error:'Erro',failed:'Falha'}
-  feed.innerHTML='<h2>'+channelNames[service]+' · Horários de Lisboa</h2>'+(items.map((p,index)=>{
+  const labels={public:'Publicado',private:'Privado',unlisted:'Não listado',sent:'Publicado',scheduled:'Agendado',draft:'Rascunho',pending:'Pendente',error:'Erro',failed:'Falha'}
+  feed.innerHTML='<h2>'+(service==='legacy'?'YouTube no Buffer · somente leitura':channelNames[service])+' · Horários de Lisboa</h2>'+(items.map((p,index)=>{
    const t=p.sentAt||p.dueAt
-   const action=p.status==='draft'&&Date.parse(p.dueAt)>Date.now()+60000?'<button data-draft="'+index+'">Agendar neste horário</button>':''
-   return '<article class="box"><b>'+esc(labels[p.status]||p.status)+'</b> '+(t?new Date(t).toLocaleString('pt-BR',{timeZone:'Europe/Lisbon'}):'')+'<p>'+esc(p.text)+'</p>'+action+'</article>'
-  }).join('')||'<p>Nenhuma publicação encontrada no Buffer.</p>')
+   const action=service!=='legacy'&&p.status==='draft'&&Date.parse(p.dueAt)>Date.now()+60000?'<button data-draft="'+index+'">Agendar neste horário</button>':''
+   const title=p.title?'<h3>'+esc(p.title)+'</h3>':''
+   return '<article class="box"><b>'+esc(labels[p.status]||p.status)+'</b> '+(t?new Date(t).toLocaleString('pt-BR',{timeZone:'Europe/Lisbon'}):'')+title+'<p>'+esc(p.text)+'</p>'+action+'</article>'
+  }).join('')||'<p>Nenhuma publicação encontrada.</p>')
   for(const button of feed.querySelectorAll('[data-draft]')){
    const {id,dueAt,text}=items[button.dataset.draft]
    button.onclick=()=>{
@@ -107,7 +109,7 @@ function composeVideo(rows){
  <label style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="generated" style="width:auto">Declarar conteúdo gerado por IA</label>
  <label>Quando publicar<select id="publishMode"><option value="later">Agendar</option><option value="now">Publicar agora</option></select></label>
  <label id="timeLabel">Data e hora de Lisboa<input id="publishTime" type="datetime-local" required></label>
- <p>O vídeo será enviado ao Buffer para validação. A publicação exige sua confirmação.</p>
+ <p>O YouTube recebe o vídeo diretamente após a confirmação. Para Instagram e TikTok, a validação envia uma cópia ao Buffer.</p>
  <button type="submit" class="primary">Validar e revisar</button>
  </fieldset><div id="report" role="status"></div></form>`
  const form=$('#videoForm'), fields=form.querySelector('fieldset'), report=$('#report'), file=$('#videoFile'), player=$('#watch')
@@ -132,7 +134,7 @@ function composeVideo(rows){
  update()
  const lock=value=>{busy=value;fields.disabled=value;$('#cancelVideo').disabled=value}
  const display=results=>Object.entries(results).map(([id,r])=>{
-  const label={validated:'Formato validado',scheduled:'Agendado',sent:'Publicado',draft:'Rascunho',pending:'Pendente',buffer:'Na fila'}[r.status]||r.status
+  const label={checked:'Canal e dados conferidos · envio direto',accepted:'Recebido pelo YouTube',validated:'Formato validado',scheduled:'Agendado',sent:'Publicado',draft:'Rascunho',pending:'Pendente',buffer:'Na fila'}[r.status]||r.status
   return `<p><b>${channelNames[id]}</b> · ${esc(r.error||label)} ${r.id?'· '+esc(r.id):''}</p>`
  }).join('')
  form.onsubmit=async e=>{
@@ -145,7 +147,13 @@ function composeVideo(rows){
   if(!job.caption){report.textContent='Escreva a legenda.';return}
   try{
    lock(true)
-   if(!ticket){
+   const direct=targets.includes('youtube'),others=targets.filter(t=>t!=='youtube')
+   const checks={}
+   if(direct){
+    report.textContent='Conferindo o canal no YouTube…'
+    checks.youtube=await fromStudio('checkYouTube',job)
+   }
+   if(others.length&&!ticket){
     report.textContent='Enviando MP4 para validação…'
     const response=await fetch('/upload',{method:'POST',headers:{'Content-Type':'video/mp4'},body:f})
     const data=await response.json()
@@ -154,7 +162,7 @@ function composeVideo(rows){
    }
    job.video=ticket
    report.textContent='Validando o pedido nas redes selecionadas…'
-   const checks=await fromStudio('validate',job)
+   if(others.length)Object.assign(checks,await fromStudio('validate',{...job,targets:others}))
    if(Object.values(checks).some(r=>r.error)){lock(false);report.innerHTML=display(checks);return}
    const action=job.mode==='later'?'Agendar para '+job.when.split('T')[0].split('-').reverse().join('/')+' às '+job.when.split('T')[1]+' (Lisboa)':'Publicar agora'
    busy=false;$('#cancelVideo').disabled=false
@@ -164,7 +172,19 @@ function composeVideo(rows){
     if(busy)return
     lock(true);report.textContent='Enviando… Aguarde sem fechar esta página.'
     try{
-     const results=await fromStudio('send',{...job,approved:true})
+     const results={}
+     if(direct){
+      try{
+       const meta=JSON.stringify({...job,video:undefined,targets:['youtube'],approved:true})
+       const response=await fetch('/youtube-upload',{method:'POST',body:new Blob([meta+'\n',f],{type:'application/octet-stream'})})
+       const result=await response.json()
+       results.youtube=response.ok?result:{error:result}
+      }catch{results.youtube={error:'Sem confirmação. Confira o canal antes de repetir.'}}
+     }
+     if(others.length){
+      try{Object.assign(results,await fromStudio('send',{...job,targets:others,approved:true}))}
+      catch{for(const t of others)results[t]={error:'Sem confirmação. Confira a rede antes de repetir.'}}
+     }
      report.innerHTML='<h3>Resultado por rede</h3>'+display(results)+'<p>Consulte o histórico antes de repetir qualquer envio.</p>'
     }catch{report.textContent='Sem confirmação. Confira cada rede antes de reenviar.'}
     busy=false;$('#cancelVideo').disabled=false
