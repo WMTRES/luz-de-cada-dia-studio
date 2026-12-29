@@ -10,6 +10,7 @@ ROOT=HERE.parent
 DB=HERE/'studio.sqlite'
 PORT=int(os.environ.get('PORT','8766'))
 URL=f'http://127.0.0.1:{PORT}'
+PUBLIC_ORIGIN=os.environ.get('PUBLIC_ORIGIN','').rstrip('/')
 PERIODS=['Bom Dia','Boa Tarde','Boa Noite']
 FOLDERS=['Pendentes de Aprovacao','Aprovados','Publicados']
 CACHE=HERE/'capas'
@@ -83,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_POST(self):
-        if self.path not in ('/plan','/youtube','/network') or self.headers.get('Origin')!=URL or self.headers.get('Host')!=URL[7:]:return self.send_error(403)
+        if self.path not in ('/plan','/youtube','/network') or (self.headers.get('Origin') not in (None,URL,PUBLIC_ORIGIN)):return self.send_error(403)
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<40000: raise ValueError()
@@ -102,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.IntegrityError:self.reply('Já existe um plano nesse horário.',code=409)
         except (ValueError,KeyError,TypeError):self.reply('Confira a data, o horário e a versão escolhida.',code=400)
     def do_GET(self):
-        if self.headers.get('Host')!=URL[7:]:return self.send_error(403)
+        if self.headers.get('Host') not in (URL[7:],PUBLIC_ORIGIN.replace('https://','').replace('http://','')):return self.send_error(403)
         path=self.path.split('?')[0]
         if path=='/callback':
             try:
