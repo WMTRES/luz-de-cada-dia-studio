@@ -84,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_POST(self):
-        if self.path not in ('/plan','/youtube','/network') or (self.headers.get('Origin') not in (None,URL,PUBLIC_ORIGIN)):return self.send_error(403)
+        if self.path not in ('/plan','/youtube','/network') or self.headers.get('Host')!=URL[7:] or self.headers.get('Origin')!=URL:return self.send_error(403)
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<40000: raise ValueError()
@@ -153,7 +153,11 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     ThreadingHTTPServer.allow_reuse_address=False
-    try:server=ThreadingHTTPServer(('0.0.0.0',PORT),Handler)
+    if PUBLIC_ORIGIN:
+        from cloud import hosted
+        ThreadingHTTPServer(('0.0.0.0',PORT),hosted(Handler,HERE,PUBLIC_ORIGIN)).serve_forever()
+        sys.exit()
+    try:server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
     except OSError:
         import urllib.request
         if 'clips' in json.load(urllib.request.urlopen(URL+'/data',timeout=3)):webbrowser.open(URL)
@@ -161,6 +165,3 @@ if __name__=='__main__':
     threading.Thread(target=networks.worker,args=(database,ROOT,scan),daemon=True).start()
     if '--quiet' not in sys.argv:webbrowser.open(URL)
     server.serve_forever()
-
-
-
