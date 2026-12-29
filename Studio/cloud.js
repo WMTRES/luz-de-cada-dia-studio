@@ -62,10 +62,28 @@ async function loadFeed(service){
   const items=await fromStudio('posts',{service})
   if(rev!==cloudRevision||!feed.isConnected)return
   const labels={sent:'Publicado',scheduled:'Agendado',draft:'Rascunho',pending:'Pendente',error:'Erro',failed:'Falha'}
-  feed.innerHTML='<h2>'+channelNames[service]+' · Horários de Lisboa</h2>'+(items.map(p=>{
+  feed.innerHTML='<h2>'+channelNames[service]+' · Horários de Lisboa</h2>'+(items.map((p,index)=>{
    const t=p.sentAt||p.dueAt
-   return '<article class="box"><b>'+esc(labels[p.status]||p.status)+'</b> '+(t?new Date(t).toLocaleString('pt-BR',{timeZone:'Europe/Lisbon'}):'')+'<p>'+esc(p.text)+'</p></article>'
+   const action=p.status==='draft'&&Date.parse(p.dueAt)>Date.now()+60000?'<button data-draft="'+index+'">Agendar neste horário</button>':''
+   return '<article class="box"><b>'+esc(labels[p.status]||p.status)+'</b> '+(t?new Date(t).toLocaleString('pt-BR',{timeZone:'Europe/Lisbon'}):'')+'<p>'+esc(p.text)+'</p>'+action+'</article>'
   }).join('')||'<p>Nenhuma publicação encontrada no Buffer.</p>')
+  for(const button of feed.querySelectorAll('[data-draft]')){
+   const {id,dueAt,text}=items[button.dataset.draft]
+   button.onclick=()=>{
+    button.textContent='Confirmar agendamento no '+channelNames[service]+' · '+new Date(dueAt).toLocaleString('pt-BR',{timeZone:'Europe/Lisbon'})+' (Lisboa)'
+    button.onclick=async()=>{
+     button.disabled=true
+     button.textContent='Agendando…'
+     try{
+      const saved=await fromStudio('scheduleDraft',{service,id,dueAt,text,approved:true})
+      if(saved.id===id&&saved.status==='scheduled'&&Date.parse(saved.dueAt)===Date.parse(dueAt)){
+       button.closest('article').querySelector('b').textContent='Agendado'
+       button.remove()
+      }else button.textContent='Confira o estado atualizado na rede.'
+     }catch(err){button.textContent=err.message}
+    }
+   }
+  }
  }catch(error){
   if(!feed.isConnected||rev!==cloudRevision)return
   if(error.status===401)accessForm()
